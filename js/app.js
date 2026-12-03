@@ -96,6 +96,7 @@ app.save = async () => {
   clearTimeout(saveT);
   const P = app.P;
   if (!P || !app.dirty) return;
+  if (remotePending && app.remoteSync && !remoteBusy()) { await app.remoteSync(); if (app.P !== P) return app.save(); }
   app.dirty = false;
   try {
     await Store.put(P);
@@ -174,6 +175,7 @@ async function openProject(P) {
     if (!ok) { app.go('#/'); return; }
   }
   app.P = P;
+  app.lin = lineage(); app.lin.adopt(linOf(P));
   app.hist = { undo: [], redo: [] };
   editedSinceOpen = false;
   app.readOnly = false;
@@ -994,23 +996,109 @@ addEventListener('keydown', e => {
 }, false);
 
 /* ---------------- perubahan dari perangkat lain (/amatu.js) ---------------- */
-addEventListener('amatu:change', async e => {
+/* ---- merge with copies from other devices (template, inlined per app) ----
+   Every stored copy carries _w (its write id) and _p (the copy it was built on). A copy that arrives from another
+   device is merged three-way against the copy IT was built on (kept in a small ring here), so edits made on two
+   devices at the same moment are all kept; with no known common copy the merge is a union (nothing is dropped). */
+function lineage(max) {
+  max = max || 8;
+  var ring = new Map(), own = new Set(), cur = null;
+  var strip = function (o) { if (!o || typeof o !== 'object' || Array.isArray(o)) return o; var c = Object.assign({}, o); delete c._w; delete c._p; return c; };
+  var hash = function (s) { var a = 0x811c9dc5, b = 0x9747b28c; for (var i = 0; i < s.length; i++) { var c = s.charCodeAt(i); a = Math.imul(a ^ c, 16777619); b = Math.imul(b ^ c, 2246822507); } return (a >>> 0).toString(36) + (b >>> 0).toString(36); };
+  var wid = function () { return Date.now().toString(36) + Math.random().toString(36).slice(2, 8); };
+  var L = {
+    strip: strip,
+    get cur() { return cur; },
+    know: function (o) { if (!o || !o._w) return; ring.delete(o._w); ring.set(o._w, JSON.stringify(strip(o))); while (ring.size > max) ring.delete(ring.keys().next().value); },
+    at: function (id) { var s = id && ring.get(id); return s ? JSON.parse(s) : null; },
+    // this tab's state now equals o (loaded or adopted); copies without an id get a local one
+    // (an older copy without an id gets one from its content, the same on every device)
+    adopt: function (o) { if (!o) return; if (!o._w) { var j = JSON.stringify(strip(o)); ring.set(cur = 'h' + hash(j), j); return; } L.know(o); cur = o._w; },
+    // just before writing: o gets a new id built on the current one
+    stamp: function (o) { o._p = cur; o._w = wid(); L.know(o); own.add(cur = o._w); if (own.size > 50) own.delete(own.values().next().value); return o; },
+    // nothing changed since the copy this state was read from / written as
+    same: function (m) { var p = cur && ring.get(cur); return p != null && JSON.stringify(strip(m)) === p; },
+    // what to do with an incoming copy t, given this tab's state m: null = nothing new, 'adopt', or { base } to merge
+    plan: function (m, t) {
+      if (!t || (t._w && t._w === cur)) return null;
+      if (t._w && ring.has(t._w)) return null;          // a copy already known here (written or merged before)
+      var parent = cur && ring.get(cur), unchanged = parent != null && JSON.stringify(strip(m)) === parent;
+      if (t._p != null && t._p === cur) return unchanged ? 'adopt' : { base: parent ? JSON.parse(parent) : null };
+      var base = t._p != null ? L.at(t._p) : (own.has(cur) ? null : (parent ? JSON.parse(parent) : null));   // (_p null: an older app version wrote it)
+      if (base) return { base: base };
+      // origin unknown: take it only when this tab holds nothing of its own that it might lack, else union
+      return unchanged && !own.has(cur) ? 'adopt' : { base: null };
+    },
+  };
+  return L;
+}
+// app.lin = lineage of the open project: every stored copy carries _w/_p. A copy from another device is merged
+// three-way (per task/resource/assignment) against the copy it was built on — never dropped. While a dialog or a
+// cell is being edited the merge waits and retries by itself.
+const payOf = P => { const c = JSON.parse(JSON.stringify(AP.Share ? AP.Share.payload(P) : M.clean(P))); delete c._w; delete c._p; return c; };
+const linOf = P => Object.assign(payOf(P), { _w: P._w, _p: P._p });
+{
+  const put0 = Store.put;
+  Store.put = async P => {
+    if (P && app.P && P === app.P && app.lin) {
+      const pay = linOf(P);
+      if (!P._w || !app.lin.same(pay)) { app.lin.stamp(pay); P._w = pay._w; P._p = pay._p; }
+    } else if (P && !P._w) P._w = Date.now().toString(36) + Math.random().toString(36).slice(2, 8);   // a new project: one shared starting id
+    return put0(P);
+  };
+}
+let remotePending = false, remoteT = 0, remoteRun = null;
+const remoteBusy = () => UI.isDialogOpen() || !!(app.view && app.view.grid && app.view.grid.editor) ||
+  !!(document.activeElement && document.activeElement.closest && document.activeElement.closest('#doc-title'));
+async function remoteSync() {
+  clearTimeout(remoteT);
+  if (!remotePending) return;
+  if (remoteRun) return remoteRun;
+  const P0 = app.P;
+  if (!P0) { remotePending = false; return; }
+  if (remoteBusy()) { remoteT = setTimeout(remoteSync, 1200); return; }
+  remoteRun = (async () => {
+    remotePending = false;
+    const fresh = await Store.get(P0.id);
+    if (!fresh || app.P !== P0) return;
+    const t = linOf(M.fix(fresh));
+    const plan = app.lin.plan(payOf(P0), t);
+    if (!plan) return;                                     // nothing new from another device
+    const theirs = payOf(fresh), merge = plan !== 'adopt';
+    // origin unknown (first edits after an update, made at the same moment): items both copies hold count as the
+    // same items (their version as base, so edits made here win), items only one side holds are kept
+    const common = (m, t) => { const b = JSON.parse(JSON.stringify(t)); for (const k of ['tasks', 'res', 'asg']) { const ids = new Set((m[k] || []).map(x => x.uid)); b[k] = (b[k] || []).filter(x => ids.has(x.uid)); } const ci = new Set((m.cals || []).map(x => x.id)); b.cals = (b.cals || []).filter(x => ci.has(x.id)); return b; };
+    const mine = payOf(P0);
+    const merged = merge ? (AP.Share ? AP.Share.merge(plan.base || common(mine, theirs), mine, theirs) : mine) : theirs;
+    const N = M.fix(JSON.parse(JSON.stringify(merged)));
+    Object.assign(N, { id: P0.id, share: P0.share, lock: P0.lock, view: P0.view, starred: P0.starred, created: P0.created || fresh.created, _w: fresh._w, _p: fresh._p });
+    if (!N.name) N.name = P0.name;
+    N.rev = Math.max(fresh.rev || 0, P0.rev || 0);
+    N.updated = Math.max(fresh.updated || 0, P0.updated || 0);
+    if (!app.readOnly) { app.hist.undo.push({ label: 'Perubahan dari perangkat lain', s: snapOf(P0) }); app.hist.redo = []; }
+    const sel = app.selTasks().map(t => t.uid);
+    app.P = N;
+    app.lin.adopt(t);
+    S.calc(N);
+    app.refresh();
+    app.reselect(sel);
+    const ti = $('#doc-title'); if (ti && document.activeElement !== ti) ti.value = N.name;
+    document.title = N.name + ' — Amatu Project';
+    if (merge) app.markDirty();                           // simpan hasil gabungan (perubahan saya + mereka)
+    else if (app.dirty) app.markDirty(true);              // hanya tampilan yang berubah di sini
+    else { app.dirty = false; clearTimeout(saveT); app.saveState('saved'); }
+    UI.toast(merge ? 'Perubahan dari perangkat lain digabung' : 'Proyek diperbarui dari perangkat lain', { key: 'remote', ms: 2200 });
+  })();
+  try { await remoteRun; } catch (e) { console.warn('sinkron', e); } finally { remoteRun = null; }
+  if (remotePending) remoteT = setTimeout(remoteSync, 300);
+}
+app.remoteSync = remoteSync;
+addEventListener('amatu:change', e => {
   const keys = (e.detail && e.detail.keys) || [];
   if (!keys.some(k => k === 'db:amatu-msproject' || /amatu-msproject/.test(k))) return;
   if (!app.P) { if (!$('#home').hidden) AP.Home.show(); return; }
-  if (app.dirty || UI.isDialogOpen() || (app.view && app.view.grid && app.view.grid.editor)) return;
-  const fresh = await Store.get(app.P.id);
-  if (!fresh) return;
-  if ((fresh.rev || 0) <= (app.P.rev || 0) && (fresh.updated || 0) <= (app.P.updated || 0)) return;
-  const sel = app.selTasks().map(t => t.uid);
-  const view = app.P.view;
-  const P = M.fix(fresh);
-  P.view = view;
-  app.P = P;
-  S.calc(P);
-  app.refresh();
-  app.reselect(sel);
-  UI.toast('Proyek diperbarui dari perangkat lain', { key: 'remote', ms: 2200 });
+  remotePending = true;
+  remoteSync();
 });
 
 /* ---------------- mulai ---------------- */

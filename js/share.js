@@ -6,7 +6,7 @@ const AP = window.AP, U = AP.U, UI = AP.UI, M = AP.M, S = AP.S, Store = AP.Store
 const Sh = AP.Share = {};
 const APP = 'msproject';
 // local-only parts of a project never go to the share copy
-const DROP = ['id', 'share', 'lock', 'view', 'starred', 'rev', 'updated', 'created', 'root', 'load', 'sd', 'calcMs', 'needCalc', 'loop', '_ctx'];
+const DROP = ['_w', '_p', 'id', 'share', 'lock', 'view', 'starred', 'rev', 'updated', 'created', 'root', 'load', 'sd', 'calcMs', 'needCalc', 'loop', '_ctx'];
 Sh.key = L.shareKey;
 Sh.payload = P => { const c = M.clean(P); for (const k of DROP) delete c[k]; return c; };
 
